@@ -317,7 +317,8 @@ class IagFakeBank(FakeBank):
 
     def __init__(self, *, authenticated=True, asks_session=True, callback=IAG_CALLBACK,
                  redirect="/authorize/callback?x=1", form=None, pending=None,
-                 answer=None, answer_http=200, success_url=f"{IAG_HOST}/am/done?x=1", **kwargs):
+                 answer=None, answer_http=200, success_url=f"{IAG_HOST}/am/done?x=1",
+                 authorize=None, **kwargs):
         super().__init__(**kwargs)
         self.authenticated = authenticated
         self.asks_session = asks_session
@@ -328,6 +329,7 @@ class IagFakeBank(FakeBank):
         self.answer = answer
         self.answer_http = answer_http
         self.success_url = success_url
+        self.authorize = authorize or {}
 
     def _form(self) -> httpx.Response:
         text = self.form if self.form is not None else (
@@ -346,6 +348,7 @@ class IagFakeBank(FakeBank):
             return httpx.Response(200, json={
                 "method": "GET", "action": f"{IAG_HOST}/am/oauth2/authorize",
                 "parameters": {"request": SECRET_JWE, "client_id": "iag-client", "scope": "openid"},
+                **self.authorize,
             })
         if path == "/am/oauth2/authorize":
             self.requests.append(request)
@@ -371,6 +374,21 @@ class IagFakeBank(FakeBank):
             self.requests.append(request)
             return httpx.Response(200, json={"parameters": {"code": SECRET_CODE}})
         return super().handle(request)
+
+
+class IagStepStatus(IagFakeBank):
+    """`iag` with the status of one step replaced; the body stays the one of a good answer."""
+
+    def __init__(self, path: str, status: int):
+        super().__init__()
+        self.path = path
+        self.status = status
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        response = super().handle(request)
+        if request.url.path == self.path:
+            return httpx.Response(self.status, content=response.content)
+        return response
 
 
 class IagReplayTest(unittest.IsolatedAsyncioTestCase):
@@ -425,6 +443,41 @@ class IagReplayTest(unittest.IsolatedAsyncioTestCase):
         for status in (401, 403):
             with self.subTest(status=status), self.assertRaises(replay.SessionExpired):
                 await self.run_chain(IagFakeBank(answer=b'{"code": 401}', answer_http=status))
+
+    async def test_a_session_refused_at_a_page_of_iag_is_expired(self):
+        for path in ("/am/oauth2/authorize", "/authorize/callback", "/am/done"):
+            for status in (401, 403):
+                bank = IagStepStatus(path, status)
+                with self.subTest(path=path, status=status), self.assertRaises(replay.SessionExpired):
+                    await self.run_chain(bank)
+                self.assertEqual(bank.paths()[-1], path)
+
+    async def test_an_outage_at_any_step_keeps_the_session(self):
+        # The body alone would be enough to go on: the status is what stops the chain.
+        for path in ("/am/oauth2/authorize", "/authorize/callback", "/am/json/authenticate",
+                     "/am/done", "/api/oauth/v2/callback"):
+            bank = IagStepStatus(path, 503)
+            with self.subTest(path=path), self.assertRaises(replay.ReplayError) as ctx:
+                await self.run_chain(bank)
+            self.assertIs(type(ctx.exception), replay.UpstreamError)
+            self.assertEqual(bank.paths()[-1], path)
+
+    async def test_an_authorize_answer_that_cannot_be_followed_stops_there(self):
+        for authorize in (
+            {"parameters": {}},
+            {"parameters": None},
+            {"parameters": {"request": SECRET_JWE, "max_age": 60}},
+            {"action": f"{IAG_HOST}/am/oauth2/authorize?x=1"},
+        ):
+            bank = IagFakeBank(authorize=authorize)
+            with self.subTest(authorize=authorize), self.assertRaises(replay.UpstreamError):
+                await self.run_chain(bank)
+            self.assertEqual(bank.paths(), ["/api/oauth/v2/authorize"])
+
+    async def test_a_relative_success_address_is_followed_on_the_provider(self):
+        bank = IagFakeBank(success_url="/am/done?x=1")
+        self.assertEqual((await self.run_chain(bank)).access_token, SECRET_TOKEN)
+        self.assertEqual(bank.requests[4].url.host, IAG_HOST.removeprefix("https://"))
 
     async def test_an_unexpected_provider_answer_keeps_the_session(self):
         for bank in (
@@ -481,6 +534,7 @@ class IagReplayTest(unittest.IsolatedAsyncioTestCase):
             IagFakeBank(redirect=broken),
             IagFakeBank(success_url=broken),
             IagFakeBank(callback=broken),
+            IagFakeBank(callback=f"{IAG_CALLBACK}?x=1"),
             IagFakeBank(pending={"authenticate_url": broken}),
         ):
             with self.subTest(), self.assertRaises(replay.UpstreamError):
